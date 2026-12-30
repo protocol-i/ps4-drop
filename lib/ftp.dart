@@ -5,6 +5,8 @@ import 'dart:math';
 
 const wait = Duration(seconds: 35);
 const pkg = '/data/pkg', old = '/data/Pkg', other = '/data/PS4Drop';
+String destination(String name) =>
+    name.toLowerCase().endsWith('.pkg') ? pkg : other;
 typedef Entry = ({String name, int size, String folder});
 Future<String> discover() async {
   final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -159,7 +161,7 @@ class Console {
         name.isEmpty) {
       throw 'Unsupported filename.';
     }
-    final target = name.toLowerCase().endsWith('.pkg') ? pkg : other;
+    final target = destination(name);
     final temp = '.drop-${Random.secure().nextInt(1 << 30)}.part';
     late int size;
     await session(() async {
@@ -178,18 +180,20 @@ class Console {
         size = await file.length();
         if (size == 0) throw 'Empty file.';
         source = '$target/$temp';
-        int sent = 0;
+        int sent = 0, flushed = 0;
         await data('STOR $temp', (s) async {
           await for (final bytes in file.openRead()) {
             s.add(bytes);
             sent += bytes.length;
-            if (sent % 1048576 == 0) {
+            if (sent - flushed >= 1048576) {
+              flushed = sent;
               await s.flush().timeout(wait);
               tick(sent, size);
             }
           }
           await s.flush().timeout(wait);
           await s.close().timeout(wait);
+          tick(sent, size);
         });
         final contents = await list(target);
         if (contents[temp] != size || sent != size) {

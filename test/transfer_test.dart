@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ps4_drop/ftp.dart';
+import 'package:ps4_drop/batch.dart';
 
 void main() {
   test('multi-chunk upload, duplicate, move and reconnect', () async {
@@ -81,6 +82,16 @@ void main() {
       c.transfer('demo.txt', file, progress),
       throwsA(contains('already exists')),
     );
+    final batch = Batch(c.host, [
+      for (final name in ['first.pkg', 'demo.txt', 'third.txt'])
+        Upload(name, file, 2100000),
+    ]);
+    await batch.send(c, (_, i, s, t) {});
+    expect(batch.verified, 2);
+    expect(batch.jobs[1].failure, contains('already exists'));
+    expect(files['/data/pkg/first.pkg'], 2100000);
+    expect(files['/data/PS4Drop/third.txt'], 2100000);
+    expect(files.keys.where((k) => k.endsWith('.part')), isEmpty);
     await c.transfer('game.pkg', null, progress);
     expect(files['/data/pkg/game.pkg'], 62);
     expect(files.containsKey('/data/Pkg/game.pkg'), false);

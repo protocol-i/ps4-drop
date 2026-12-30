@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
 
 import 'ftp.dart';
+import 'batch.dart';
 
 void main() => runApp(
   MaterialApp(
@@ -31,7 +32,9 @@ void main() => runApp(
 );
 
 class Drop extends StatefulWidget {
-  const Drop({super.key});
+  const Drop({super.key, this.consoleFactory = Console.new, this.pickUploads});
+  final Console Function(String) consoleFactory;
+  final Future<List<Upload>> Function()? pickUploads;
   @override
   State<Drop> createState() => _DropState();
 }
@@ -49,6 +52,139 @@ class _DropState extends State<Drop> {
   String status = 'Enable GoldHEN FTP and join the same network.';
   bool busy = false, error = false;
   double? fraction;
+  Batch? queue;
+  String query = '';
+  Future<List<Upload>> pickLocal() async {
+    final files = await FilePicker.pickFiles();
+    if (files.isEmpty) return [];
+    final jobs = <Upload>[];
+    for (final f in files) {
+      if (f.path == null) throw 'Save ${f.name} locally first.';
+      final file = File(f.path!);
+      jobs.add(Upload(f.name, file, await file.length()));
+    }
+    return jobs;
+  }
+
+  Future<Batch?> selectBatch(String h) async {
+    final jobs = await (widget.pickUploads ?? pickLocal)();
+    if (!mounted || jobs.isEmpty) return null;
+    final batch = Batch(h, jobs);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Text('Upload to $h?'),
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${jobs.length} selected · ${bytes(batch.total)}',
+              style: title(16),
+            ),
+            const SizedBox(height: 12),
+            for (final j in jobs) ...[
+              Text(j.name),
+              Text(
+                '${j.folder}/ · ${bytes(j.size)}',
+                style: const TextStyle(color: muted),
+              ),
+              const SizedBox(height: 10),
+            ],
+            const Text(
+              'Keep the app open until verification finishes. Existing files will not be overwritten.',
+            ),
+            if (queue?.complete == false)
+              const Text('Starting this batch replaces the current queue.'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Upload'),
+          ),
+        ],
+      ),
+    );
+    return ok == true ? batch : null;
+  }
+
+  Widget queuePanel(Batch batch, bool ready) => Card(
+    color: Colors.white,
+    elevation: 0,
+    margin: const EdgeInsets.only(top: 16),
+    child: Padding(
+      padding: const EdgeInsets.all(15),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text('Transfer queue', style: title(17))),
+              IconButton(
+                tooltip: 'Clear queue',
+                onPressed: busy
+                    ? null
+                    : () => setState(() {
+                        queue = null;
+                        status = '';
+                      }),
+                icon: const Icon(Icons.close, size: 20),
+              ),
+            ],
+          ),
+          Text(
+            '${batch.verified} of ${batch.jobs.length} verified · ${bytes(batch.total)}',
+            style: const TextStyle(color: muted),
+          ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 220),
+            child: ListView.builder(
+              shrinkWrap: true,
+              primary: false,
+              itemCount: batch.jobs.length,
+              itemBuilder: (_, i) {
+                final j = batch.jobs[i];
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  leading: Icon(switch (j.phase) {
+                    Phase.verified => Icons.check_circle_outline,
+                    Phase.waiting => Icons.schedule,
+                    Phase.sending => Icons.upload,
+                    Phase.failed => Icons.error_outline,
+                  }, color: j.phase == Phase.failed ? Colors.red : blue),
+                  title: Text(j.name),
+                  subtitle: Text(j.failure ?? '${j.folder}/ · ${j.phase.name}'),
+                );
+              },
+            ),
+          ),
+          if (batch.running && batch.jobs.last.phase == Phase.waiting)
+            TextButton(
+              onPressed: batch.stop
+                  ? null
+                  : () => setState(() => batch.stop = true),
+              child: Text(
+                batch.stop
+                    ? 'Stopping after this file…'
+                    : 'Stop after this file',
+              ),
+            )
+          else if (!busy && !batch.complete)
+            TextButton(
+              onPressed: ready ? () => run(retry: true) : null,
+              child: const Text('Retry unfinished files'),
+            ),
+        ],
+      ),
+    ),
+  );
+
   @override
   void initState() {
     super.initState();
@@ -77,6 +213,7 @@ class _DropState extends State<Drop> {
     bool find = false,
     Entry? move,
     bool upload = false,
+    bool retry = false,
   }) async {
     if (busy) return;
     setState(() {
@@ -84,7 +221,7 @@ class _DropState extends State<Drop> {
       error = false;
       fraction = null;
       status = upload
-          ? 'Choose a file…'
+          ? 'Choose files…'
           : move != null
           ? 'Review package…'
           : find
@@ -94,30 +231,43 @@ class _DropState extends State<Drop> {
     try {
       if (find) ip.text = await discover();
       final h = ip.text.trim();
-      final c = Console(h);
+      final c = widget.consoleFactory(h);
       String? verified;
-      if (upload || move != null) {
-        File? file;
-        String name;
-        if (upload) {
-          final files = await FilePicker.pickFiles();
-          if (files.isEmpty) {
-            status = 'Selection cancelled.';
-            return;
-          }
-          final f = files.single;
-          if (f.path == null) throw 'Save this file locally first.';
-          file = File(f.path!);
-          name = f.name;
-        } else {
-          name = move!.name;
+      if (upload || retry) {
+        final batch = retry ? queue : await selectBatch(h);
+        if (batch == null || !mounted) {
+          status = 'Selection cancelled.';
+          return;
         }
-        final dir = name.toLowerCase().endsWith('.pkg') ? pkg : other;
+        queue = batch;
+        await batch.send(c, (job, index, sent, elapsed) {
+          if (!mounted) return;
+          setState(() {
+            final total = job.size;
+            fraction = total > 0 ? (sent / total).clamp(0, 1) : null;
+            final detail = job.phase == Phase.failed
+                ? 'Failed'
+                : job.phase == Phase.verified
+                ? 'Verified'
+                : sent >= total
+                ? 'Checking file size…'
+                : '${bytes(sent)} of ${bytes(total)} (${(100 * sent / total).floor()}%) · ${rateLabel(sent, total, elapsed)}';
+            status =
+                'File ${index + 1} of ${batch.jobs.length} · ${job.name}\n$detail';
+          });
+        });
+        verified = batch.complete
+            ? 'Size verified for all ${batch.jobs.length} files.'
+            : 'Queue stopped with ${batch.jobs.length - batch.verified} unfinished. See the queue for details.';
+        error = !batch.complete;
+      } else if (move != null) {
+        final name = move.name;
+        const dir = pkg;
         if (!mounted) return;
         final ok = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: Text(upload ? 'Upload file?' : 'Move package?'),
+            title: const Text('Move package?'),
             content: Text(
               '$name\n\n$h  →  $dir/\n\nKeep the app open until verification finishes.',
             ),
@@ -128,7 +278,7 @@ class _DropState extends State<Drop> {
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(ctx, true),
-                child: Text(upload ? 'Upload' : 'Move'),
+                child: const Text('Move'),
               ),
             ],
           ),
@@ -138,7 +288,7 @@ class _DropState extends State<Drop> {
           return;
         }
         setState(() => status = 'Preparing $name…');
-        await c.transfer(name, file, (sent, total) {
+        await c.transfer(name, null, (sent, total) {
           if (mounted) {
             setState(() {
               fraction = sent / total;
@@ -150,12 +300,14 @@ class _DropState extends State<Drop> {
         verified = 'Size verified • $dir/$name';
       }
       items = await c.inventory();
+      if (queue?.host != h) queue = null;
       host = h;
       status = verified ?? '';
       filter = 0;
     } catch (e) {
       error = true;
       host = null;
+      query = '';
       items = [];
       if (e is SocketException) {
         final code = e.osError?.errorCode;
@@ -180,7 +332,7 @@ class _DropState extends State<Drop> {
       title: const Text('Transfer guide'),
       scrollable: true,
       content: const Text(
-        '1. Connect both devices to a trusted local network. FTP is unencrypted.\n\n2. Enable the GoldHEN FTP server on port 2121. Use Find PS4 or enter the console IP.\n\n3. Choose a file and confirm the destination. Keep both devices awake until the size check finishes.\n\nPackages     /data/pkg/\nOther files     /data/PS4Drop/\n\nUse Move for packages in /data/Pkg/. Install packages on the console.',
+        '1. Connect both devices to a trusted local network. FTP is unencrypted.\n\n2. Enable the GoldHEN FTP server on port 2121. Use Find PS4 or enter the console IP.\n\n3. Choose one or more files and confirm the destinations. Keep both devices awake until the size check finishes.\n\nPackages     /data/pkg/\nOther files     /data/PS4Drop/\n\nUse Move for packages in /data/Pkg/. Install packages on the console.',
       ),
       actions: [
         TextButton(
@@ -195,6 +347,7 @@ class _DropState extends State<Drop> {
     final connected = host != null;
     final ready = connected && !busy;
     final shown = items
+        .where((e) => e.name.toLowerCase().contains(query.toLowerCase()))
         .where(
           (e) =>
               filter == 0 ||
@@ -240,7 +393,7 @@ class _DropState extends State<Drop> {
     final upload = FilledButton.icon(
       onPressed: ready ? () => run(upload: true) : null,
       icon: const Icon(Icons.file_upload_outlined, size: 20),
-      label: const Text('Upload file'),
+      label: const Text('Upload files'),
     );
     return Scaffold(
       body: SafeArea(
@@ -355,6 +508,7 @@ class _DropState extends State<Drop> {
                                     ? null
                                     : () => setState(() {
                                         host = null;
+                                        query = '';
                                         items = [];
                                         status = '';
                                       }),
@@ -409,6 +563,7 @@ class _DropState extends State<Drop> {
                     ],
                   ),
                 ],
+                if (connected && queue != null) queuePanel(queue!, ready),
                 const SizedBox(height: 28),
                 Row(
                   children: [
@@ -440,6 +595,14 @@ class _DropState extends State<Drop> {
                   child: Column(
                     children: [
                       if (connected) ...[
+                        TextField(
+                          onChanged: (v) => setState(() => query = v.trim()),
+                          decoration: const InputDecoration(
+                            prefixIcon: Icon(Icons.search),
+                            hintText: 'Search console files',
+                            border: InputBorder.none,
+                          ),
+                        ),
                         SingleChildScrollView(
                           scrollDirection: Axis.horizontal,
                           child: Row(
@@ -492,14 +655,18 @@ class _DropState extends State<Drop> {
                               const SizedBox(height: 10),
                               Text(
                                 connected
-                                    ? 'No files here'
+                                    ? (query.isEmpty
+                                          ? 'No files here'
+                                          : 'No matching files')
                                     : 'No console connected',
                                 style: title(17),
                               ),
                               const SizedBox(height: 5),
                               Text(
                                 connected
-                                    ? 'Upload a file or check another tab.'
+                                    ? (query.isEmpty
+                                          ? 'Upload a file or check another tab.'
+                                          : 'Try another filename or tab.')
                                     : 'Connect to view and upload files.',
                                 textAlign: TextAlign.center,
                                 style: const TextStyle(color: muted),
