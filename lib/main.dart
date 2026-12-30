@@ -405,18 +405,11 @@ class _DropState extends State<Drop> {
               children: [
                 Row(
                   children: [
-                    Container(
+                    Image.asset(
+                      'assets/ps4drop.png',
                       width: 40,
                       height: 40,
-                      decoration: BoxDecoration(
-                        color: blue,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.layers_rounded,
-                        color: Colors.white,
-                        size: 28,
-                      ),
+                      excludeFromSemantics: true,
                     ),
                     const SizedBox(width: 11),
                     Text('PS4 Drop', style: title(23)),
